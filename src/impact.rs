@@ -66,38 +66,78 @@ const SPREAD_PRIOR_N: f64 = 20.0;
 /// Rating points per standard deviation of WPA/round.
 const RATING_PER_SD: f64 = 0.15;
 
-// ---- HenrikDev v4 match: only the fields the rating needs ----------------------------------
+// ---- HenrikDev v4 match: only the fields the rating and match report need --------------------
 
 #[derive(Deserialize)]
 pub struct MatchDto {
-    metadata: MetaDto,
+    pub(crate) metadata: MetaDto,
     #[serde(default)]
-    players: Vec<MatchPlayerDto>,
+    pub(crate) players: Vec<MatchPlayerDto>,
     #[serde(default)]
-    rounds: Vec<RoundDto>,
+    pub(crate) rounds: Vec<RoundDto>,
     #[serde(default)]
     kills: Vec<KillDto>,
 }
 
 #[derive(Deserialize)]
-struct MetaDto {
-    match_id: String,
+pub(crate) struct MetaDto {
+    pub(crate) match_id: String,
     #[serde(default)]
-    map: Option<IdDto>,
+    pub(crate) map: Option<IdDto>,
+    #[serde(default)]
+    pub(crate) queue: Option<QueueDto>,
 }
 
 #[derive(Deserialize)]
-struct IdDto {
-    id: String,
+pub(crate) struct IdDto {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize)]
-struct MatchPlayerDto {
-    puuid: String,
+pub(crate) struct QueueDto {
+    pub(crate) name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MatchPlayerDto {
+    pub(crate) puuid: String,
     #[serde(default)]
-    agent: Option<IdDto>,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) tag: String,
+    #[serde(default)]
+    pub(crate) team_id: String,
+    /// Shared by players who queued together.
+    #[serde(default)]
+    pub(crate) party_id: String,
+    #[serde(default)]
+    pub(crate) agent: Option<IdDto>,
+    #[serde(default)]
+    pub(crate) stats: TotalsDto,
     #[serde(default)]
     ability_casts: CastsDto,
+}
+
+/// A player's whole-match totals.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct TotalsDto {
+    pub(crate) score: i32,
+    pub(crate) kills: u32,
+    pub(crate) deaths: u32,
+    pub(crate) assists: u32,
+    pub(crate) headshots: u32,
+    pub(crate) bodyshots: u32,
+    pub(crate) legshots: u32,
+    pub(crate) damage: DealtDto,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct DealtDto {
+    pub(crate) dealt: i32,
 }
 
 /// Whole-match totals; per-round counts are not populated by the API.
@@ -117,8 +157,8 @@ impl CastsDto {
 }
 
 #[derive(Deserialize)]
-struct RoundDto {
-    winning_team: Option<String>,
+pub(crate) struct RoundDto {
+    pub(crate) winning_team: Option<String>,
     /// "Attacker" / "Defender".
     winning_team_role: Option<String>,
     plant: Option<SpikeDto>,

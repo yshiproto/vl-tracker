@@ -104,6 +104,8 @@ struct IdentityDto {
 struct PregameMatchDto {
     #[serde(rename = "AllyTeam")]
     ally_team: Option<PregameTeamDto>,
+    #[serde(rename = "MapID", default)]
+    map: String,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +130,8 @@ struct PregamePlayerDto {
 struct CoreMatchDto {
     #[serde(rename = "Players", default)]
     players: Vec<CorePlayerDto>,
+    #[serde(rename = "MapID", default)]
+    map: String,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +202,23 @@ struct SeasonalInfoDto {
 #[derive(Deserialize)]
 struct RegionLocaleDto {
     region: String,
+}
+
+#[derive(Deserialize)]
+struct CompetitiveUpdatesDto {
+    #[serde(rename = "Matches", default)]
+    matches: Vec<CompetitiveUpdateDto>,
+}
+
+#[derive(Deserialize)]
+struct CompetitiveUpdateDto {
+    #[serde(rename = "MatchID")]
+    match_id: String,
+    /// 0 while unranked (placements), when rank rating doesn't move.
+    #[serde(rename = "TierAfterUpdate", default)]
+    tier_after: u32,
+    #[serde(rename = "RankedRatingEarned", default)]
+    earned: i32,
 }
 
 /// A logged-in Riot Client session. Shared across fetch tasks behind an `Arc`.
@@ -301,7 +322,7 @@ impl RiotSession {
                 }
             })
             .collect();
-        Ok(Roster { match_id: match_id.to_owned(), ffa: false, slots })
+        Ok(Roster { match_id: match_id.to_owned(), ffa: false, map: dto.map, slots })
     }
 
     pub async fn core_roster(&self, match_id: &str) -> Result<Roster> {
@@ -325,7 +346,7 @@ impl RiotSession {
                 }
             })
             .collect();
-        Ok(Roster { match_id: match_id.to_owned(), ffa, slots })
+        Ok(Roster { match_id: match_id.to_owned(), ffa, map: dto.map, slots })
     }
 
     /// Resolves Riot IDs for many players in one request.
@@ -362,6 +383,16 @@ impl RiotSession {
             })
             .collect();
         Ok(RankProfile { current, acts })
+    }
+
+    /// Rank rating the local player gained or lost in each of their last 20 competitive matches.
+    pub async fn rr_changes(&self) -> Result<HashMap<String, i32>> {
+        let url = format!(
+            "{}/mmr/v1/players/{}/competitiveupdates?startIndex=0&endIndex=20&queue=competitive",
+            self.pd, self.puuid
+        );
+        let dto: CompetitiveUpdatesDto = self.remote_json(|c| c.get(&url)).await?;
+        Ok(dto.matches.into_iter().filter(|m| m.tier_after > 0).map(|m| (m.match_id, m.earned)).collect())
     }
 
     async fn current_season(&self) -> Result<&String> {

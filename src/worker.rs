@@ -4,6 +4,7 @@
 //! * no Riot Client: check the lockfile every 5s
 //! * menus / agent select: local presence every 4s (GLZ only while in agent select)
 //! * in a loaded match: local presence every 15s, no remote calls until it ends
+//! * once a match ends: its report, retried until Riot publishes the match
 //!
 //! The UI is only woken when something it displays changes.
 
@@ -18,10 +19,11 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use crate::henrik_api::{Account, Henrik, IMPACT_PAGE};
-use crate::impact::{self, WinModel};
+use crate::impact::{self, MatchDto, WinModel};
 use crate::model::{Command, Error, Event, Fetch, IconKey, Result, Roster, Status, UiSink};
 use crate::riot_local::{LogTail, Lockfile, LoopState, RiotSession};
 use crate::val_assets::{self, Assets};
+use crate::{party, report};
 
 const IDLE_POLL: Duration = Duration::from_secs(5);
 const MENU_POLL: Duration = Duration::from_secs(4);
@@ -33,6 +35,8 @@ const LOADING_MAX: Duration = Duration::from_secs(120);
 const ASSET_RETRY: Duration = Duration::from_secs(60);
 /// Rank/stats are not re-requested for a player seen within this window.
 const PLAYER_TTL: Duration = Duration::from_secs(30 * 60);
+/// Seconds to wait before each attempt at a finished match; it takes a moment to be published.
+const REPORT_WAITS: [u64; 7] = [5, 10, 20, 30, 60, 60, 120];
 
 pub fn spawn(
     ctx: egui::Context,
@@ -65,6 +69,8 @@ enum TaskDone {
     /// `ok == false` means a transient failure; the player is re-scheduled on the next tick.
     Player { puuid: String, ok: bool },
     Lookup { query: String, result: Result<Account> },
+    /// The match that just ended is available, so the local player's history is out of date.
+    MatchPublished { me: String },
 }
 
 /// Notices from independent sources are tracked separately so one clearing doesn't hide another.
@@ -192,6 +198,10 @@ impl Worker {
                     self.ui.send(Event::LookupFailed { query, reason });
                 }
             },
+            TaskDone::MatchPublished { me } => {
+                self.fetched.remove(&me);
+                self.schedule_roster();
+            }
         }
     }
 
@@ -217,6 +227,10 @@ impl Worker {
             }
         };
 
+        // Presence leaving INGAME is what ends a loaded match.
+        if matches!(state, LoopState::Menus | LoopState::Pregame) {
+            self.finish_match();
+        }
         let result = match state {
             LoopState::Menus => {
                 self.set_status(Status::InMenu);
@@ -232,8 +246,8 @@ impl Worker {
                 }
                 r => r.map(|_| MENU_POLL),
             },
-            // Roster loaded: presence leaving INGAME is what ends the match, no remote calls
-            // beyond following the log while the loading screen is up.
+            // Roster loaded: no remote calls beyond following the log while the loading screen
+            // is up.
             LoopState::InGame if self.roster_is_core && self.roster.is_some() => Ok(self.poll_loading()),
             LoopState::InGame => match self.poll_core(&session).await {
                 Ok(false) => {
@@ -268,7 +282,10 @@ impl Worker {
             let fallback = self.assets.as_ref().and_then(|a| a.client_version.as_deref());
             match RiotSession::connect(lock, self.local.clone(), self.remote.clone(), fallback).await {
                 Ok(s) => {
-                    self.session = Some(Arc::new(s));
+                    let s = Arc::new(s);
+                    self.ui.send(Event::Me(s.puuid.clone()));
+                    self.send_names(s.names(&[&s.puuid]).await);
+                    self.session = Some(s);
                     self.set_notice(NoticeSource::Riot, None);
                 }
                 // Not logged in / still booting surfaces as HTTP errors; stay quiet and retry.
@@ -320,6 +337,7 @@ impl Worker {
         if self.poll_core(session).await? {
             return Ok(self.poll_loading());
         }
+        self.finish_match();
         if self.poll_pregame(session).await? {
             return Ok(MENU_POLL);
         }
@@ -340,22 +358,45 @@ impl Worker {
             .collect();
         let names = if unnamed.is_empty() { Ok(Vec::new()) } else { session.names(&unnamed).await };
         self.set_roster(Some(roster), is_core);
-        // On failure, unresolved players fall back to a HenrikDev account lookup in their fetch job.
+        self.send_names(names);
+        self.schedule_roster();
+    }
+
+    /// On failure, unresolved players fall back to a HenrikDev account lookup in their fetch job.
+    fn send_names(&mut self, names: Result<Vec<(String, String)>>) {
         for (puuid, riot_id) in names.unwrap_or_default() {
             self.named.insert(puuid.clone());
             self.ui.send(Event::Name { puuid, riot_id });
         }
-        self.schedule_roster();
     }
 
-    /// Queue rank/stats fetches for every visible player in the current roster.
+    /// Queue rank/stats fetches for the local player and everyone visible in the current roster.
     fn schedule_roster(&mut self) {
-        let (Some(roster), Some(session)) = (&self.roster, &self.session) else { return };
-        let region = session.region.clone();
-        let puuids: Vec<String> = roster.slots.iter().filter(|s| !s.hidden).map(|s| s.puuid.clone()).collect();
+        let Some(session) = self.session.clone() else { return };
+        self.schedule(&session.puuid, &session.region);
+        let slots = self.roster.iter().flat_map(|r| &r.slots);
+        let puuids: Vec<String> = slots.filter(|s| !s.hidden).map(|s| s.puuid.clone()).collect();
         for puuid in puuids {
-            self.schedule(&puuid, &region);
+            self.schedule(&puuid, &session.region);
         }
+    }
+
+    /// Queues the report for a loaded match that just ended; no-op otherwise.
+    fn finish_match(&mut self) {
+        let (true, Some(roster), Some(session)) = (self.roster_is_core, &self.roster, &self.session) else { return };
+        if !roster.ffa {
+            let job = ReportJob {
+                session: session.clone(),
+                henrik: self.henrik.clone(),
+                win_model: self.win_model.clone(),
+                assets: self.assets.clone(),
+                ui: self.ui.clone(),
+                match_id: roster.match_id.clone(),
+                hidden: roster.slots.iter().filter(|s| s.hidden).map(|s| s.puuid.clone()).collect(),
+            };
+            self.tasks.spawn(job.run());
+        }
+        self.roster_is_core = false;
     }
 
     fn schedule(&mut self, puuid: &str, region: &str) {
@@ -394,6 +435,7 @@ impl Worker {
                 let assets = Arc::new(assets);
                 self.ui.send(Event::Assets(assets.clone()));
                 self.assets = Some(assets);
+                self.set_notice(NoticeSource::Assets, None);
                 for key in std::mem::take(&mut self.icons_waiting) {
                     self.load_icon(key);
                 }
@@ -485,7 +527,14 @@ impl PlayerJob {
         transient |= rank.as_ref().is_err_and(Error::is_transient);
         self.ui.send(Event::Rank { puuid: self.puuid.clone(), rank: Fetch::from(rank) });
 
-        let stats = self.henrik.stats(&self.region, &self.puuid).await;
+        let own = self.session.as_ref().filter(|s| s.puuid == self.puuid);
+        if let Some(session) = own
+            && let Ok(changes) = session.rr_changes().await
+        {
+            self.ui.send(Event::RrChanges(changes));
+        }
+
+        let stats = self.henrik.stats(&self.region, &self.puuid, own.is_some()).await;
         transient |= stats.as_ref().is_err_and(Error::is_transient);
         self.ui.send(Event::Stats { puuid: self.puuid.clone(), stats: Fetch::from(stats) });
 
@@ -508,24 +557,71 @@ impl PlayerJob {
             matches.extend(page);
             let impact = {
                 let mut model = self.win_model.lock().unwrap_or_else(|e| e.into_inner());
-                model.ingest(&matches);
+                let learned = model.ingest(&matches);
                 let impact = impact::evaluate(&matches, &self.puuid, &model, self.assets.as_deref());
                 if last && let Some(i) = &impact {
                     model.record_spread(i.wpa_per_round as f64);
                 }
                 // Persistence is best effort: a failed write only loses what this session learned.
-                let _ = model.save();
+                if learned || last {
+                    let _ = model.save();
+                }
                 impact
             };
             self.ui.send(Event::Impact {
                 puuid: self.puuid.clone(),
                 impact: Fetch::from(impact.ok_or(Error::NotFound)),
             });
+            let mates = party::mates(&matches, &self.puuid);
+            self.ui.send(Event::PartyMates { puuid: self.puuid.clone(), mates });
             if last {
                 break;
             }
         }
 
         TaskDone::Player { puuid: self.puuid, ok: !transient }
+    }
+}
+
+struct ReportJob {
+    session: Arc<RiotSession>,
+    henrik: Arc<Henrik>,
+    win_model: Arc<std::sync::Mutex<WinModel>>,
+    assets: Option<Arc<Assets>>,
+    ui: UiSink,
+    match_id: String,
+    /// Players who hid their name in this match.
+    hidden: HashSet<String>,
+}
+
+impl ReportJob {
+    async fn run(self) -> TaskDone {
+        let me = self.session.puuid.clone();
+        if let Some(m) = self.fetch().await {
+            if let Ok(changes) = self.session.rr_changes().await {
+                self.ui.send(Event::RrChanges(changes));
+            }
+            let report = {
+                let mut model = self.win_model.lock().unwrap_or_else(|e| e.into_inner());
+                model.ingest(std::slice::from_ref(&m));
+                report::build(&m, &me, &self.hidden, &model, self.assets.as_deref())
+            };
+            if let Some(report) = report {
+                self.ui.send(Event::Report(Arc::new(report)));
+            }
+        }
+        TaskDone::MatchPublished { me }
+    }
+
+    async fn fetch(&self) -> Option<MatchDto> {
+        for wait in REPORT_WAITS {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            match self.henrik.match_by_id(&self.session.region, &self.match_id).await {
+                Ok(m) => return Some(m),
+                Err(e) if e.is_transient() || matches!(e, Error::NotFound) => {}
+                Err(_) => return None, // no usable API key
+            }
+        }
+        None
     }
 }
