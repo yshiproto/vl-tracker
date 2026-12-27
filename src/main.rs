@@ -124,6 +124,8 @@ struct App {
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
+        // The overlay's dark panels need light text, whatever theme Windows uses.
+        ctx.set_theme(egui::Theme::Dark);
         let config = Config::load();
         let api_key = config.henrik_api_key.clone();
         let (events, commands) = worker::spawn(
