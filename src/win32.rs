@@ -104,9 +104,9 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_TOPMOST, IsIconic, MSG, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WM_HOTKEY,
-        WS_EX_NOACTIVATE,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_TOPMOST, IsIconic, MB_ICONERROR, MSG,
+        MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+        WM_HOTKEY, WS_EX_NOACTIVATE,
     };
     use windows_sys::core::{PCWSTR, w};
 
@@ -151,6 +151,12 @@ mod imp {
             Ok(failed) => Err(format!("could not register hotkey {} (invalid or used by another app)", failed.join(", "))),
             Err(_) => Err("hotkey thread exited".into()),
         }
+    }
+
+    /// Shows an error in a message box; release builds have no console to print to.
+    pub fn show_error(message: &str) {
+        let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide.as_ptr(), w!("vltracker"), MB_ICONERROR) };
     }
 
     /// Primary monitor in physical pixels: x, y, width, height.
@@ -332,6 +338,9 @@ mod imp {
     pub fn spawn_hotkeys(_: &str, _: &str, _: impl Fn(Hotkey) + Send + 'static) -> Result<(), String> {
         Err("global hotkeys are only supported on Windows".into())
     }
+    pub fn show_error(message: &str) {
+        eprintln!("{message}");
+    }
     pub fn primary_monitor() -> Option<[i32; 4]> {
         None
     }
@@ -381,5 +390,53 @@ mod tests {
         assert!(disables_fullscreen_optimizations(exe, "~ DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE"));
         assert!(!disables_fullscreen_optimizations(exe, "~ HIGHDPIAWARE"));
         assert!(!disables_fullscreen_optimizations(r"C:\VALORANT\other.exe", "~ DISABLEDXMAXIMIZEDWINDOWEDMODE"));
+    }
+
+    /// Runs the real Win32 calls against stand-in windows. Ignored by default because a running
+    /// Valorant would be found instead; CI runs it on Windows.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens windows; run with --ignored on a desktop without Valorant"]
+    fn overlay_follows_a_stand_in_game_window() {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect,
+            RegisterClassW, SW_MINIMIZE, ShowWindow, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        };
+        use windows_sys::core::w;
+
+        assert_eq!(game_window(None), None);
+        let mut class: WNDCLASSW = unsafe { std::mem::zeroed() };
+        class.lpfnWndProc = Some(DefWindowProcW);
+        class.lpszClassName = w!("UnrealWindow");
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        let null = std::ptr::null_mut();
+        let open = |title, x, y, width, height| unsafe {
+            let style = WS_POPUP | WS_VISIBLE;
+            CreateWindowExW(0, class.lpszClassName, title, style, x, y, width, height, null, null, null, null)
+        };
+        let game = open(w!("VALORANT  "), 120, 90, 640, 360);
+        let overlay = open(w!("vltracker test overlay"), 0, 0, 50, 50);
+        assert!(!game.is_null() && !overlay.is_null());
+
+        let hwnd = find_window("vltracker test overlay").expect("own window found by title");
+        assert_eq!(hwnd, overlay as isize);
+        let found = game_window(Some(hwnd)).expect("game found by class and title");
+        assert_eq!(found.rect, [120, 90, 640, 360]);
+
+        place_on_top(hwnd, found.rect);
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(hwnd as HWND, &mut r) };
+        assert_eq!([r.left, r.top, r.right, r.bottom], [120, 90, 760, 450]);
+        let topmost = unsafe { GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST;
+        assert_ne!(topmost, 0, "overlay is in the topmost band");
+
+        set_no_activate(hwnd);
+        set_region(hwnd, Some(&[[0, 0, 10, 10], [20, 20, 30, 30]]));
+        assert!(!exclusive_fullscreen(), "nothing is running fullscreen");
+
+        unsafe { ShowWindow(game, SW_MINIMIZE) };
+        assert!(game_window(Some(hwnd)).is_some_and(|g| !g.in_front), "a minimized game hides the overlay");
+        unsafe { (DestroyWindow(game), DestroyWindow(overlay)) };
     }
 }
