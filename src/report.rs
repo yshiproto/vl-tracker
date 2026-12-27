@@ -1,6 +1,7 @@
 //! Post-match report: everyone's scoreline and impact in one finished match.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::impact::{self, MatchDto, WinModel};
 use crate::model::{MatchReport, ReportPlayer, Side};
@@ -12,7 +13,7 @@ const MIN_ROUNDS: usize = 4;
 /// `hidden` lists players who hid their name in the lobby; finished matches reveal it, so it is
 /// withheld here. `None` when `me` didn't play or the mode has no rounds to report on.
 pub fn build(
-    m: &MatchDto,
+    m: &Arc<MatchDto>,
     me: &str,
     hidden: &HashSet<String>,
     model: &WinModel,
@@ -70,7 +71,7 @@ pub fn build(
 mod tests {
     use super::*;
 
-    fn sample(rounds: usize) -> MatchDto {
+    fn sample(rounds: usize) -> Arc<MatchDto> {
         let player = |id: &str, team: &str, score: i32| {
             format!(
                 r#"{{"puuid":"{id}","name":"{id}","tag":"1","team_id":"{team}","agent":{{"id":"A","name":"Jett"}},
@@ -88,7 +89,7 @@ mod tests {
             player("ghost", "Blue", 2000),
             (0..rounds).map(round).collect::<Vec<_>>().join(",")
         );
-        serde_json::from_str(&json).unwrap()
+        Arc::new(serde_json::from_str(&json).unwrap())
     }
 
     #[test]

@@ -39,11 +39,11 @@ const REPORT_POPUP: Duration = Duration::from_secs(20);
 
 /// Loading-screen box: fits inside a player's 405×114 banner.
 const LOADING_BOX: Vec2 = Vec2::new(250.0, 58.0);
-/// Agent-select box: one 126 px card wide, fits the strip under the card row.
-const AGENT_BOX: Vec2 = Vec2::new(126.0, 36.0);
+/// Agent-select box: one 126 px card wide, with room for both lines and the frame.
+const AGENT_BOX: Vec2 = Vec2::new(126.0, 44.0);
 const BADGE: f32 = 24.0;
-/// Tallest the detail card gets at 1080p, with every section filled in.
-const CARD_HEIGHT: f32 = 1000.0;
+/// Just above the tallest the detail card gets at 1080p, with every section filled in.
+const CARD_HEIGHT: f32 = 1100.0;
 const INTERACTIVE_TITLE: &str = "vltracker overlay (interactive)";
 const PASSTHROUGH_TITLE: &str = "vltracker overlay";
 const ACCENT: Color32 = Color32::from_rgb(240, 200, 80);
@@ -184,6 +184,10 @@ impl OverlayState {
         }
     }
 
+    pub(crate) fn is_calibrating(&self) -> bool {
+        self.calibrating.is_some()
+    }
+
     pub fn blocked_by_exclusive_fullscreen(&self) -> bool {
         self.exclusive
     }
@@ -256,11 +260,15 @@ fn box_size(layout: Layout) -> Vec2 {
 }
 
 impl App {
+    /// Whether the hotkey has anything to show right now.
+    pub(crate) fn overlay_has_content(&self) -> bool {
+        self.roster.is_some() || (self.status == Status::InMenu && self.report.is_some())
+    }
+
     pub(crate) fn on_hotkey(&mut self, key: Hotkey) {
         match key {
             Hotkey::Toggle => {
-                let has_content = self.roster.is_some() || (self.status == Status::InMenu && self.report.is_some());
-                if self.overlay.calibrating.is_none() && has_content {
+                if self.overlay.calibrating.is_none() && self.overlay_has_content() {
                     self.overlay.toggle_clickable(self.status);
                 }
             }
@@ -423,7 +431,12 @@ impl App {
                 .iter()
                 .map(|r| {
                     let r = r.expand(2.0);
-                    [(r.min.x * ppp) as i32, (r.min.y * ppp) as i32, (r.max.x * ppp).ceil() as i32, (r.max.y * ppp).ceil() as i32]
+                    [
+                        (r.min.x * ppp).floor() as i32,
+                        (r.min.y * ppp).floor() as i32,
+                        (r.max.x * ppp).ceil() as i32,
+                        (r.max.y * ppp).ceil() as i32,
+                    ]
                 })
                 .collect::<Vec<_>>()
         });
@@ -775,6 +788,7 @@ fn drag_placeholder(
     let resp = egui::Area::new(Id::unique(id))
         .current_pos(canvas.to_screen(*anchor, layout))
         .pivot(pivot)
+        .movable(false)
         .sense(Sense::drag())
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -790,7 +804,12 @@ fn drag_placeholder(
         });
     let delta = resp.response.drag_delta();
     if delta != Vec2::ZERO {
-        *anchor = canvas.to_anchor(canvas.to_screen(*anchor, layout) + delta, layout);
+        // Clamp the whole box, not just its anchor, so it can't be parked partly off screen.
+        let rect = resp.response.rect;
+        let limit = (canvas.size - rect.size()).max(Vec2::ZERO).to_pos2();
+        let min = (rect.min + delta).clamp(Pos2::ZERO, limit);
+        let moved = Rect::from_min_size(min, rect.size());
+        *anchor = canvas.to_anchor(pivot.pos_in_rect(&moved), layout);
     }
 }
 
