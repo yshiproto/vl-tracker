@@ -79,6 +79,23 @@ fn outcome(won: u32, lost: u32) -> (&'static str, Color32) {
     }
 }
 
+/// First-run steps, shown until an API key is saved.
+fn setup_help(ui: &mut egui::Ui) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(RichText::new("One-time setup").strong());
+        ui.label("Ranks work right away. Match history, stats and impact need a free HenrikDev API key:");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("1. Sign in and generate a Basic key at");
+            ui.hyperlink_to("api.henrikdev.xyz", "https://api.henrikdev.xyz/dashboard/api-keys");
+        });
+        ui.label("2. Paste it into \"HenrikDev key\" above and press Save.");
+        ui.label(
+            RichText::new("The key is stored only on this PC. Don't share it or use someone else's.").small().weak(),
+        );
+    });
+    ui.add_space(8.0);
+}
+
 fn rr_label(rr: i32) -> RichText {
     RichText::new(format!("{rr:+} RR")).color(if rr >= 0 { GOOD } else { BAD })
 }
@@ -95,6 +112,9 @@ impl App {
 
     /// The main window while no match is on: last match report, history, and records.
     pub(crate) fn menu_view(&mut self, ui: &mut egui::Ui) {
+        if self.config.henrik_api_key.is_empty() {
+            setup_help(ui);
+        }
         let Some(me) = self.me.clone() else {
             let msg = match self.status {
                 Status::WaitingForClient => "Start the Riot Client and log in. Matches are detected automatically.",

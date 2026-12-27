@@ -34,6 +34,14 @@ use crate::val_assets::Assets;
 use crate::win32::Hotkey;
 
 const ICON_SIZE: f32 = 28.0;
+/// Riot requires this notice to be visible in third-party apps.
+const LEGAL_NOTICE: &str = concat!(
+    "vltracker ",
+    env!("CARGO_PKG_VERSION"),
+    " isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone \
+     officially involved in producing or managing Riot Games properties. Riot Games, and all associated \
+     properties are trademarks or registered trademarks of Riot Games, Inc."
+);
 
 fn main() -> eframe::Result {
     // reqwest is built without a bundled crypto provider; use ring for all TLS.
@@ -46,11 +54,17 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 360.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "vltracker",
         options,
         Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
-    )
+    );
+    if let Err(e) = &result {
+        win32::show_error(&format!(
+            "vltracker could not open its window: {e}\n\nUpdating your graphics driver usually fixes this."
+        ));
+    }
+    result
 }
 
 #[derive(Default)]
@@ -803,6 +817,9 @@ impl eframe::App for App {
             ui.add_space(4.0);
             self.top_bar(ui);
             ui.add_space(2.0);
+        });
+        egui::Panel::bottom("legal").show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(LEGAL_NOTICE).small().weak()).wrap());
         });
         if self.lookup.is_some() {
             egui::Panel::bottom("lookup").show(ui, |ui| {

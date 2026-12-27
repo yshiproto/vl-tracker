@@ -2,11 +2,16 @@
 name = "vltracker"
 version = "0.1.0"
 edition = "2024"
+description = "Lightweight VALORANT match tracker and overlay for Windows"
+license = "GPL-3.0-only"
+repository = "https://github.com/yshiproto/vl-tracker"
+publish = false
 
 [dependencies]
 base64 = "0.23.1"
 # `clipboard` connects copy/paste to the OS clipboard (without it, egui only pastes text copied inside the app).
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+# `links` opens hyperlinks in the browser.
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 parking_lot = "0.12.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
