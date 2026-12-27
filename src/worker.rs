@@ -28,6 +28,7 @@ use crate::model::{
 };
 use crate::riot_local::{Lockfile, LogTail, LoopState, RiotSession};
 use crate::val_assets::{self, Assets};
+use crate::{party, report};
 
 const IDLE_POLL: Duration = Duration::from_secs(5);
 const MENU_POLL: Duration = Duration::from_secs(4);
@@ -41,6 +42,10 @@ const ASSET_RETRY: Duration = Duration::from_secs(60);
 const PLAYER_TTL: Duration = Duration::from_secs(30 * 60);
 /// Safety limit for unusually long histories; the UI labels this as an upper bound.
 const ACT_MATCH_CAP: u32 = 300;
+/// Seconds to wait before each attempt at a finished match; it takes a moment to be published.
+const REPORT_WAITS: [u64; 7] = [5, 10, 20, 30, 60, 60, 120];
+/// Party links come from this many of a player's newest matches.
+const PARTY_MATCHES: u32 = 10;
 
 pub fn spawn(
     ctx: egui::Context,
@@ -93,6 +98,10 @@ enum TaskDone {
     Lookup {
         query: String,
         result: Result<Account>,
+    },
+    /// The match that just ended is available, so the local player's history is out of date.
+    MatchPublished {
+        me: String,
     },
 }
 
@@ -273,6 +282,11 @@ impl Worker {
                     self.ui.send(Event::LookupFailed { query, reason });
                 }
             },
+            TaskDone::MatchPublished { me } => {
+                self.cheap_fetched.remove(&me);
+                self.fetched.remove(&me);
+                self.schedule_roster();
+            }
         }
     }
 
@@ -320,6 +334,7 @@ impl Worker {
             LoopState::Menus => {
                 self.menu_observations = self.menu_observations.saturating_add(1);
                 if self.roster.is_none() || self.menu_observations >= 2 {
+                    self.finish_match();
                     self.set_status(Status::InMenu);
                     self.set_roster(None, false);
                     self.log_tail = None;
@@ -383,7 +398,10 @@ impl Worker {
                 .await
             {
                 Ok(s) => {
-                    self.session = Some(Arc::new(s));
+                    let s = Arc::new(s);
+                    self.ui.send(Event::Me(s.puuid.clone()));
+                    self.send_names(s.names(&[&s.puuid]).await);
+                    self.session = Some(s);
                     self.set_notice(NoticeSource::Riot, None);
                 }
                 // Not logged in / still booting surfaces as HTTP errors; stay quiet and retry.
@@ -420,6 +438,7 @@ impl Worker {
         };
         if self.roster_is_core {
             self.previous_core_id = self.roster.as_ref().map(|r| r.match_id.clone());
+            self.finish_match();
         }
         self.loading = None;
         self.set_status(Status::AgentSelect);
@@ -505,25 +524,53 @@ impl Worker {
             session.names(&unnamed).await
         };
         self.set_roster(Some(roster), is_core);
-        // On failure, unresolved players fall back to a HenrikDev account lookup in their fetch job.
+        self.send_names(names);
+        self.schedule_roster();
+    }
+
+    /// On failure, unresolved players fall back to a HenrikDev account lookup in their fetch job.
+    fn send_names(&mut self, names: Result<Vec<(String, String)>>) {
         for (puuid, riot_id) in names.unwrap_or_default() {
             self.named.insert(puuid.clone());
             self.ui.send(Event::Name { puuid, riot_id });
         }
-        self.schedule_roster();
     }
 
-    /// Queue visible roster players and the manually searched player, if any.
-    fn schedule_roster(&mut self) {
-        let roster = match (&self.roster, &self.session) {
-            (Some(roster), Some(session)) => roster
-                .slots
-                .iter()
-                .filter(|s| !s.hidden)
-                .map(|s| (s.puuid.clone(), session.region.clone()))
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
+    /// Queues the report for a loaded match that just ended; no-op otherwise.
+    fn finish_match(&mut self) {
+        let (true, Some(roster), Some(session)) = (self.roster_is_core, &self.roster, &self.session)
+        else {
+            return;
         };
+        if !roster.ffa {
+            let hidden = roster.slots.iter().filter(|s| s.hidden);
+            let job = ReportJob {
+                session: session.clone(),
+                henrik: self.henrik.clone(),
+                win_model: self.win_model.clone(),
+                assets: self.assets.clone(),
+                ui: self.ui.clone(),
+                match_id: roster.match_id.clone(),
+                hidden: hidden.map(|s| s.puuid.clone()).collect(),
+            };
+            self.tasks.spawn(job.run());
+        }
+        self.roster_is_core = false;
+    }
+
+    /// Queue visible roster players, the local player, and the manually searched player, if any.
+    /// The lobby goes first: outside a match the local player is the only one waiting.
+    fn schedule_roster(&mut self) {
+        let mut roster = Vec::new();
+        if let Some(session) = &self.session {
+            let slots = self.roster.iter().flat_map(|r| &r.slots);
+            let visible = slots.filter(|s| !s.hidden).map(|s| &s.puuid);
+            roster.extend(
+                visible
+                    .chain([&session.puuid])
+                    .map(|p| (p.clone(), session.region.clone())),
+            );
+        }
         for (puuid, region) in roster {
             self.schedule(&puuid, &region);
         }
@@ -721,7 +768,17 @@ impl PlayerJob {
                 rank: Fetch::from(rank),
             });
 
-            let stats = self.henrik.stats(&self.region, &self.puuid).await;
+            let own = self.session.as_ref().filter(|s| s.puuid == self.puuid);
+            if let Some(session) = own
+                && let Ok(changes) = session.rr_changes().await
+            {
+                self.ui.send(Event::RrChanges(changes));
+            }
+
+            let stats = self
+                .henrik
+                .stats(&self.region, &self.puuid, own.is_some())
+                .await;
             cheap_transient |= stats.as_ref().is_err_and(Error::is_transient);
             self.ui.send(Event::Stats {
                 puuid: self.puuid.clone(),
@@ -777,6 +834,7 @@ impl PlayerJob {
                 return transient;
             }
         };
+        self.send_party_mates(&page);
         {
             let mut cache = self.cache.lock();
             if prefix_matches(&matches, &page) {
@@ -831,6 +889,9 @@ impl PlayerJob {
                     return transient;
                 }
             };
+            if start < PARTY_MATCHES {
+                self.send_party_mates(&page);
+            }
             let page_len = page.len() as u32;
             {
                 let mut cache = self.cache.lock();
@@ -881,6 +942,14 @@ impl PlayerJob {
                 },
             };
         }
+    }
+
+    /// Taken from fresh pages: cached matches don't keep party IDs.
+    fn send_party_mates(&self, page: &[MatchDto]) {
+        self.ui.send(Event::PartyMates {
+            puuid: self.puuid.clone(),
+            mates: party::mates(page, &self.puuid),
+        });
     }
 
     fn unavailable(&self, depth: Depth, reason: &str) {
@@ -950,6 +1019,52 @@ impl PlayerJob {
                 reset_secs: q.reset_secs,
             });
         }
+    }
+}
+
+struct ReportJob {
+    session: Arc<RiotSession>,
+    henrik: Arc<Henrik>,
+    win_model: Arc<Mutex<WinModel>>,
+    assets: Option<Arc<Assets>>,
+    ui: UiSink,
+    match_id: String,
+    /// Players who hid their name in this match.
+    hidden: HashSet<String>,
+}
+
+impl ReportJob {
+    async fn run(self) -> TaskDone {
+        let me = self.session.puuid.clone();
+        if let Some(m) = self.fetch().await {
+            if let Ok(changes) = self.session.rr_changes().await {
+                self.ui.send(Event::RrChanges(changes));
+            }
+            let report = {
+                let mut model = self.win_model.lock();
+                if model.ingest(std::slice::from_ref(&m)) {
+                    let _ = model.save();
+                }
+                report::build(&m, &me, &self.hidden, &model, self.assets.as_deref())
+            };
+            if let Some(report) = report {
+                self.ui.send(Event::Report(Arc::new(report)));
+            }
+        }
+        TaskDone::MatchPublished { me }
+    }
+
+    async fn fetch(&self) -> Option<Arc<MatchDto>> {
+        for wait in REPORT_WAITS {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let region = &self.session.region;
+            match self.henrik.match_by_id(region, &self.match_id).await {
+                Ok(m) => return Some(Arc::new(m)),
+                Err(e) if e.is_transient() || matches!(e, Error::NotFound) => {}
+                Err(_) => return None, // no usable API key
+            }
+        }
+        None
     }
 }
 

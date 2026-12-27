@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Vec2};
 
 use crate::impact_label;
 use crate::model::{Depth, Fetch, Impact, Progress, RankProfile, RoundSwing, Stats};
-use crate::{App, PlayerInfo};
+use crate::App;
 
 pub(crate) const CARD_WIDTH: f32 = 340.0;
 const STRIP_HEIGHT: f32 = 34.0;
@@ -48,12 +48,14 @@ fn row(label: &'static str, value: String, hint: &'static str) -> Row {
     }
 }
 
-fn rows_grid(ui: &mut egui::Ui, id: &str, rows: &[Row]) {
+fn rows_grid(ui: &mut egui::Ui, id: &str, rows: &[Row], scale: f32) {
     const LABEL_WIDTH: f32 = 116.0;
     const VALUE_WIDTH: f32 = CARD_WIDTH - LABEL_WIDTH - 8.0;
+    let label_size = Vec2::new(LABEL_WIDTH, 18.0) * scale;
+    let value_size = Vec2::new(VALUE_WIDTH, 18.0) * scale;
     egui::Grid::new(id)
         .num_columns(2)
-        .spacing([8.0, 3.0])
+        .spacing([8.0 * scale, 3.0 * scale])
         .show(ui, |ui| {
             for r in rows {
                 let label = RichText::new(r.label).color(Color32::from_gray(if r.lead {
@@ -67,8 +69,8 @@ fn rows_grid(ui: &mut egui::Ui, id: &str, rows: &[Row]) {
                 } else {
                     (label, value)
                 };
-                let label = ui.add_sized([LABEL_WIDTH, 18.0], egui::Label::new(label).truncate());
-                let value = ui.add_sized([VALUE_WIDTH, 18.0], egui::Label::new(value).truncate());
+                let label = ui.add_sized(label_size, egui::Label::new(label).truncate());
+                let value = ui.add_sized(value_size, egui::Label::new(value).truncate());
                 if !r.hint.is_empty() {
                     label.on_hover_text(r.hint);
                     value.on_hover_text(format!("{}\n\n{}", r.value, r.hint));
@@ -82,33 +84,24 @@ fn rows_grid(ui: &mut egui::Ui, id: &str, rows: &[Row]) {
 
 impl App {
     /// The full card for one player. Missing data shows as a short status line per section.
-    pub(crate) fn detail_card(&mut self, ui: &mut egui::Ui, puuid: &str) {
-        ui.set_width(CARD_WIDTH);
-        let Some(PlayerInfo {
-            riot_id,
-            rank,
-            stats,
-            impact,
-            impact_depth,
-            progress,
-            progress_at,
-        }) = self.players.get(puuid).cloned()
-        else {
+    /// `scale` multiplies sizes that don't come from the `Ui`'s style (1.0 in the main window).
+    pub(crate) fn detail_card(&self, ui: &mut egui::Ui, puuid: &str, scale: f32) {
+        ui.set_width(CARD_WIDTH * scale);
+        let Some(info) = self.players.get(puuid) else {
             ui.label(RichText::new("No data for this player yet").weak());
             return;
         };
-        let name = riot_id.unwrap_or_else(|| "…".into());
-        ui.add(egui::Label::new(RichText::new(name).strong().size(16.0)).truncate());
+        let name = info.riot_id.as_deref().unwrap_or("…");
+        ui.add(egui::Label::new(RichText::new(name).strong().size(16.0 * scale)).truncate());
 
-        self.rank_section(ui, &rank);
+        self.rank_section(ui, &info.rank, scale);
 
-        match &impact {
-            Fetch::Ready(i) => {
-                self.impact_section(ui, i, impact_depth, progress.as_ref(), progress_at)
-            }
+        let progress = (info.progress.as_ref(), info.progress_at);
+        match &info.impact {
+            Fetch::Ready(i) => self.impact_section(ui, i, info.impact_depth, progress, scale),
             Fetch::Pending => {
                 section(ui, "IMPACT");
-                ui.label(RichText::new(progress_text(progress.as_ref(), progress_at)).weak());
+                ui.label(RichText::new(progress_text(progress.0, progress.1)).weak());
             }
             Fetch::Unavailable(reason) => {
                 section(ui, "IMPACT");
@@ -116,11 +109,31 @@ impl App {
             }
         }
 
-        stats_section(ui, &stats);
-        self.acts_section(ui, &rank);
+        stats_section(ui, &info.stats, scale);
+        self.agents_section(ui, &info.stats, scale);
+        self.acts_section(ui, &info.rank, scale);
     }
 
-    fn rank_section(&self, ui: &mut egui::Ui, rank: &Fetch<RankProfile>) {
+    /// Most-played agents: on the current map if the player has matches there, else overall.
+    fn agents_section(&self, ui: &mut egui::Ui, stats: &Fetch<Stats>, scale: f32) {
+        let Fetch::Ready(s) = stats else { return };
+        let map = self
+            .current_map()
+            .filter(|map| s.history.iter().any(|m| m.map == *map));
+        section(
+            ui,
+            &map.map_or("MOST PLAYED AGENTS".into(), |map| {
+                format!("AGENTS ON {}", map.to_uppercase())
+            }),
+        );
+        let matches = s
+            .history
+            .iter()
+            .filter(|m| map.is_none_or(|map| m.map == map));
+        self.agent_records(ui, "agent_rows", matches, 3, scale);
+    }
+
+    fn rank_section(&self, ui: &mut egui::Ui, rank: &Fetch<RankProfile>, scale: f32) {
         section(ui, "RANK");
         let mut rows = vec![row("Current", self.rank_text(rank), "")];
         if let Fetch::Ready(profile) = rank
@@ -132,7 +145,7 @@ impl App {
                 "Highest tier with a win, across all acts",
             ));
         }
-        rows_grid(ui, "rank_rows", &rows);
+        rows_grid(ui, "rank_rows", &rows, scale);
     }
 
     fn impact_section(
@@ -140,8 +153,8 @@ impl App {
         ui: &mut egui::Ui,
         i: &Impact,
         depth: Depth,
-        progress: Option<&Progress>,
-        progress_at: Option<std::time::Instant>,
+        (progress, progress_at): (Option<&Progress>, Option<std::time::Instant>),
+        scale: f32,
     ) {
         let scope = format!(
             "{} MATCHES",
@@ -161,7 +174,7 @@ impl App {
                 ui.label(
                     RichText::new(format!("{:.2}", i.rating))
                         .strong()
-                        .size(20.0)
+                        .size(20.0 * scale)
                         .color(color),
                 );
                 ui.label(RichText::new(label).strong().color(color));
@@ -189,8 +202,8 @@ impl App {
             );
         }
         if !i.recent_rounds.is_empty() {
-            ui.add_space(4.0);
-            round_strip(ui, &i.recent_rounds);
+            ui.add_space(4.0 * scale);
+            round_strip(ui, &i.recent_rounds, scale);
             ui.label(
                 RichText::new("Round by round, last 2 matches (hover a bar)")
                     .small()
@@ -247,8 +260,8 @@ impl App {
                 "Average competitive tier of opponents in these matches, from their rank at the time",
             ));
         }
-        rows_grid(ui, "context_rows", &context);
-        ui.add_space(6.0);
+        rows_grid(ui, "context_rows", &context, scale);
+        ui.add_space(6.0 * scale);
 
         let general = vec![
             row(
@@ -379,7 +392,7 @@ impl App {
                 "Kills that moved round-win odds by under 3 points: exit frags, eco kills",
             ));
         }
-        rows_grid(ui, "impact_rows", &rows);
+        rows_grid(ui, "impact_rows", &rows, scale);
 
         if let Some(note) = impact_note(i) {
             ui.add_space(4.0);
@@ -387,7 +400,7 @@ impl App {
         }
     }
 
-    fn acts_section(&self, ui: &mut egui::Ui, rank: &Fetch<RankProfile>) {
+    fn acts_section(&self, ui: &mut egui::Ui, rank: &Fetch<RankProfile>, scale: f32) {
         let Fetch::Ready(profile) = rank else { return };
         let acts = self.recent_acts(profile, 4);
         if acts.is_empty() {
@@ -396,7 +409,7 @@ impl App {
         section(ui, "RECENT ACTS");
         egui::Grid::new("act_rows")
             .num_columns(3)
-            .spacing([14.0, 3.0])
+            .spacing([14.0 * scale, 3.0 * scale])
             .show(ui, |ui| {
                 for (label, tier, wins, games) in acts {
                     ui.label(RichText::new(label).color(Color32::from_gray(160)));
@@ -492,7 +505,7 @@ fn progress_text(progress: Option<&Progress>, at: Option<std::time::Instant>) ->
     }
 }
 
-fn stats_section(ui: &mut egui::Ui, stats: &Fetch<Stats>) {
+fn stats_section(ui: &mut egui::Ui, stats: &Fetch<Stats>, scale: f32) {
     match stats {
         Fetch::Ready(s) => {
             section(ui, &format!("LAST {} COMPETITIVE", s.matches));
@@ -514,7 +527,7 @@ fn stats_section(ui: &mut egui::Ui, stats: &Fetch<Stats>) {
                 ),
                 row("K/D · HS%", format!("{:.2} · {:.0}%", s.kd, s.hs_pct), ""),
             ];
-            rows_grid(ui, "stats_rows", &rows);
+            rows_grid(ui, "stats_rows", &rows, scale);
         }
         Fetch::Pending => {
             section(ui, "RECENT COMPETITIVE");
@@ -529,18 +542,18 @@ fn stats_section(ui: &mut egui::Ui, stats: &Fetch<Stats>) {
 
 /// One bar per round (oldest left): up = round-win chance added, down = lost. A tick under each
 /// bar marks rounds the team won; a gap separates matches. Hover for the round.
-fn round_strip(ui: &mut egui::Ui, rounds: &[RoundSwing]) {
+pub(crate) fn round_strip(ui: &mut egui::Ui, rounds: &[RoundSwing], scale: f32) {
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(CARD_WIDTH, STRIP_HEIGHT), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(CARD_WIDTH, STRIP_HEIGHT) * scale, Sense::hover());
     let painter = ui.painter_at(rect);
     let gaps = rounds
         .iter()
         .filter(|r| r.match_start)
         .count()
         .saturating_sub(1) as f32;
-    let slot = ((rect.width() - gaps * 4.0) / rounds.len() as f32).min(10.0);
+    let slot = ((rect.width() - gaps * 4.0) / rounds.len() as f32).min(10.0 * scale);
     let mid = rect.center().y - 3.0;
-    let half = STRIP_HEIGHT / 2.0 - 5.0;
+    let half = rect.height() / 2.0 - 5.0;
     painter.hline(
         rect.x_range(),
         mid,

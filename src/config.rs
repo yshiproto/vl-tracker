@@ -18,8 +18,9 @@ pub struct Config {
     pub overlay: OverlayConfig,
 }
 
-/// Overlay anchors are fractions of a centred 1920×1080 game canvas. A calibrated layout
-/// follows the same cards across DPI and monitor sizes without stretching on non-16:9 displays.
+/// Overlay box positions are fractions of Valorant's 16:9 layout, which is scaled uniformly to the
+/// game's window (see `overlay::Canvas`). One calibration therefore holds across resolutions,
+/// monitors and display scaling with the same aspect ratio.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
@@ -41,6 +42,8 @@ pub struct OverlayConfig {
     pub loading_enemy: Vec<[f32; 2]>,
     /// `ShooterGame.log` substrings marking the first buy phase, i.e. the loading screen ending.
     pub round_start_markers: Vec<String>,
+    /// Show the match report over the game for a few seconds once a match ends.
+    pub post_match_popup: bool,
 }
 
 /// Bump when the default positions or coordinate interpretation changes.
@@ -71,6 +74,7 @@ impl Default for OverlayConfig {
             loading_enemy: loading(1357.0),
             // From Overwolf's Valorant log parser: first `Gameplay started` line = round 1 buy phase.
             round_start_markers: vec!["Gameplay started at local time".into()],
+            post_match_popup: true,
         }
     }
 }

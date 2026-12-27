@@ -1,5 +1,6 @@
 //! Types shared between the background worker and the UI thread.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -43,6 +44,8 @@ pub struct Roster {
     pub match_id: String,
     /// Deathmatch-style lobby with no two-team split.
     pub ffa: bool,
+    /// Asset path of the map, e.g. "/Game/Maps/Ascent/Ascent" (see `Assets::map_name`).
+    pub map: String,
     pub slots: Vec<Slot>,
 }
 
@@ -72,7 +75,7 @@ pub struct RankProfile {
     pub acts: Vec<ActRank>,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Stats {
     pub kd: f32,
     pub hs_pct: f32,
@@ -83,6 +86,60 @@ pub struct Stats {
     pub acs: f32,
     /// Average damage per round.
     pub adr: f32,
+    /// The matches behind these numbers, newest first. Longer than `matches` for the local player.
+    pub history: Arc<[MatchSummary]>,
+}
+
+/// One finished competitive match from a player's history.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MatchSummary {
+    pub id: String,
+    /// Display name, e.g. "Ascent".
+    pub map: String,
+    /// Lowercase agent UUID.
+    pub agent: String,
+    /// Start date, "2026-07-10".
+    pub date: String,
+    pub rounds_won: u32,
+    pub rounds_lost: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub acs: f32,
+    pub hs_pct: f32,
+}
+
+/// Everyone's performance in the match that just ended.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MatchReport {
+    pub match_id: String,
+    pub map: String,
+    /// e.g. "Competitive".
+    pub queue: String,
+    pub rounds_won: u32,
+    pub rounds_lost: u32,
+    /// The local player's own breakdown for this match.
+    pub impact: Option<Impact>,
+    /// Allies first, then by combat score.
+    pub players: Vec<ReportPlayer>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ReportPlayer {
+    /// `None` for players who hid their name in the match.
+    pub name: Option<String>,
+    /// Lowercase agent UUID.
+    pub agent: Option<String>,
+    pub side: Side,
+    pub is_self: bool,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub acs: f32,
+    pub adr: f32,
+    pub hs_pct: f32,
+    /// Impact rating over this match alone.
+    pub impact: Option<f32>,
 }
 
 /// Contribution to winning rounds over a player's recent competitive matches. The rating is a
@@ -205,6 +262,13 @@ pub enum Event {
     Name { puuid: String, riot_id: String },
     Rank { puuid: String, rank: Fetch<RankProfile> },
     Stats { puuid: String, stats: Fetch<Stats> },
+    /// Players who queued with `puuid` in their recent matches, and how often.
+    PartyMates { puuid: String, mates: HashMap<String, u32> },
+    /// The logged-in player.
+    Me(String),
+    /// Rank rating gained or lost per match ID, for the logged-in player.
+    RrChanges(HashMap<String, i32>),
+    Report(Arc<MatchReport>),
     /// `depth` is the deepest level the impact covers so far.
     Impact { puuid: String, depth: Depth, impact: Fetch<Impact> },
     /// Fetch progress for a player's deep stats.

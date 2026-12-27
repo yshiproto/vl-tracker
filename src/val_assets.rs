@@ -79,6 +79,8 @@ pub struct Assets {
     pub client_version: Option<String>,
     /// Callouts per map, keyed by lowercase map UUID (HenrikDev `metadata.map.id`).
     maps: HashMap<String, Vec<Callout>>,
+    /// Display names keyed by lowercase asset path (GLZ `MapID`).
+    map_names: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -102,8 +104,11 @@ struct RoleDto {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MapDto {
     uuid: String,
+    display_name: String,
+    map_url: String,
     #[serde(default)]
     callouts: Option<Vec<CalloutDto>>,
 }
@@ -186,9 +191,10 @@ impl Assets {
             })
             .collect();
 
-        // Callouts only feed the entry breakdown; without them it is simply omitted.
+        // Maps are optional: without them the map name and the entry breakdown are omitted.
+        let maps = maps.unwrap_or_default();
+        let map_names = maps.iter().map(|m| (m.map_url.to_ascii_lowercase(), m.display_name.clone())).collect();
         let maps = maps
-            .unwrap_or_default()
             .into_iter()
             .filter_map(|m| {
                 let callouts = m
@@ -251,6 +257,7 @@ impl Assets {
             tier_maps,
             client_version: version.ok().map(|v| v.riot_client_version),
             maps,
+            map_names,
         })
     }
 
@@ -270,6 +277,11 @@ impl Assets {
             let d = |c: &Callout| (c.x - x).powi(2) + (c.y - y).powi(2);
             d(a).total_cmp(&d(b))
         })
+    }
+
+    /// Display name for a GLZ `MapID` asset path.
+    pub fn map_name(&self, path: &str) -> Option<&str> {
+        self.map_names.get(&path.to_ascii_lowercase()).map(String::as_str)
     }
 
     pub fn agent_role(&self, uuid: &str) -> Option<&str> {

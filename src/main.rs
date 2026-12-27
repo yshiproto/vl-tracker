@@ -3,12 +3,15 @@
 mod config;
 mod details;
 mod henrik_api;
+mod history;
 mod impact;
 mod match_cache;
 mod model;
 mod overlay;
+mod party;
 #[cfg(test)]
 mod realcheck;
+mod report;
 mod riot_local;
 mod val_assets;
 mod win32;
@@ -23,10 +26,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Config;
 use crate::model::{
-    Command, Depth, Event, Fetch, IconKey, Impact, Progress, RankProfile, Roster, Side, Slot,
-    Stats, Status,
+    Command, Depth, Event, Fetch, IconKey, Impact, MatchReport, Progress, RankProfile, Roster,
+    Side, Slot, Stats, Status,
 };
-use crate::overlay::OverlayState;
+use crate::overlay::{EXCLUSIVE_NOTICE, OverlayState};
 use crate::val_assets::Assets;
 use crate::win32::Hotkey;
 
@@ -50,7 +53,7 @@ fn main() -> eframe::Result {
     )
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct PlayerInfo {
     riot_id: Option<String>,
     rank: Fetch<RankProfile>,
@@ -60,6 +63,8 @@ struct PlayerInfo {
     impact_depth: Depth,
     progress: Option<Progress>,
     progress_at: Option<std::time::Instant>,
+    /// Who this player queued with recently, and in how many matches.
+    mates: HashMap<String, u32>,
 }
 
 enum Lookup {
@@ -80,8 +85,16 @@ struct App {
     /// From the UI itself (config save, dead worker).
     local_notice: Option<String>,
     assets: Option<Arc<Assets>>,
+    /// The logged-in player.
+    me: Option<String>,
     roster: Option<Roster>,
     players: HashMap<String, PlayerInfo>,
+    /// Likely parties in the current lobby: puuid → party number.
+    parties: HashMap<String, usize>,
+    /// The local player's rank rating change per match ID.
+    rr: HashMap<String, i32>,
+    /// The last finished match.
+    report: Option<Arc<MatchReport>>,
     lookup: Option<Lookup>,
     icons: HashMap<IconKey, egui::TextureHandle>,
     icons_requested: HashSet<IconKey>,
@@ -126,8 +139,12 @@ impl App {
             notice: None,
             local_notice: hotkey_error.map(|e| format!("Overlay hotkeys: {e}")),
             assets: None,
+            me: None,
             roster: None,
             players: HashMap::new(),
+            parties: HashMap::new(),
+            rr: HashMap::new(),
+            report: None,
             lookup: None,
             icons: HashMap::new(),
             icons_requested: HashSet::new(),
@@ -150,11 +167,13 @@ impl App {
                 if self.details.as_deref().is_some_and(|puuid| {
                     !r.as_ref()
                         .is_some_and(|roster| roster.slots.iter().any(|s| s.puuid == puuid))
+                        && self.me.as_deref() != Some(puuid)
                         && !matches!(&self.lookup, Some(Lookup::Resolved(found)) if found == puuid)
                 }) {
                     self.details = None;
                 }
                 self.roster = r;
+                self.update_parties();
             }
             Event::Name { puuid, riot_id } => {
                 self.players.entry(puuid).or_default().riot_id = Some(riot_id)
@@ -181,6 +200,19 @@ impl App {
             } => {
                 self.quota = Some((remaining, reset_secs, std::time::Instant::now()));
             }
+            Event::PartyMates { puuid, mates } => {
+                // Arrives per page of history.
+                self.players.entry(puuid).or_default().mates.extend(mates);
+                self.update_parties();
+            }
+            Event::Me(puuid) => self.me = Some(puuid),
+            Event::RrChanges(rr) => self.rr = rr,
+            Event::Report(r) => {
+                self.report = Some(r);
+                if self.status == Status::InMenu && self.config.overlay.post_match_popup {
+                    self.overlay.pop_up_report();
+                }
+            }
             Event::Icon { key, image } => {
                 let tex = ctx.load_texture(format!("{key:?}"), image, egui::TextureOptions::LINEAR);
                 self.icons.insert(key, tex);
@@ -199,6 +231,16 @@ impl App {
             }
             Event::Notice(n) => self.notice = n,
         }
+    }
+
+    fn update_parties(&mut self) {
+        let players = &self.players;
+        let queued = |a: &str, b: &str| players.get(a).is_some_and(|p| p.mates.contains_key(b));
+        self.parties = self
+            .roster
+            .as_ref()
+            .map(|r| party::groups(r, queued))
+            .unwrap_or_default();
     }
 
     fn send(&mut self, cmd: Command) {
@@ -311,7 +353,7 @@ impl App {
             ui.separator();
             if ui
                 .add_enabled(
-                    self.roster.is_some(),
+                    self.overlay_has_content(),
                     egui::Button::new("Interact with overlay"),
                 )
                 .on_hover_text(format!(
@@ -338,12 +380,20 @@ impl App {
                 self.on_hotkey(Hotkey::Calibrate);
             }
         });
-        for notice in [&self.local_notice, &self.notice].into_iter().flatten() {
-            ui.label(
-                RichText::new(notice)
-                    .small()
-                    .color(Color32::from_rgb(230, 170, 90)),
-            );
+        let exclusive = self
+            .overlay
+            .blocked_by_exclusive_fullscreen()
+            .then_some(EXCLUSIVE_NOTICE);
+        let notices = [
+            self.local_notice.as_deref(),
+            self.notice.as_deref(),
+            exclusive,
+        ];
+        for notice in notices.into_iter().flatten() {
+            let text = RichText::new(notice)
+                .small()
+                .color(Color32::from_rgb(230, 170, 90));
+            ui.add(egui::Label::new(text).wrap());
         }
     }
 
@@ -418,14 +468,7 @@ impl App {
 
     fn match_view(&mut self, ui: &mut egui::Ui) {
         let Some(roster) = &self.roster else {
-            let msg = match self.status {
-                Status::WaitingForClient => {
-                    "Start the Riot Client and log in. Matches are detected automatically."
-                }
-                _ => "No active match. The lobby appears here when agent select starts.",
-            };
-            ui.centered_and_justified(|ui| ui.label(RichText::new(msg).weak()));
-            return;
+            return self.menu_view(ui);
         };
 
         let mut slots = roster.slots.clone();
@@ -437,6 +480,15 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
+                if let Some(map) = self.current_map() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(map).strong());
+                        if let Some(line) = pregame.then(|| self.map_agents_line()).flatten() {
+                            ui.label(RichText::new(line).weak());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 if ffa {
                     ui.heading("Players");
                     egui::ScrollArea::horizontal()
@@ -475,16 +527,18 @@ impl App {
     }
 
     fn player_grid(&mut self, ui: &mut egui::Ui, id: &str, slots: &[Slot], columns: Columns) {
-        self.grouped_grid(ui, id, &[("", slots)], columns);
+        self.grouped_grid(ui, id, &[("", slots)], columns, 1.0);
     }
 
     /// One grid so columns align across groups; a non-empty title adds a heading row before its group.
+    /// `scale` multiplies sizes that don't come from the `Ui`'s style.
     fn grouped_grid(
         &mut self,
         ui: &mut egui::Ui,
         id: &str,
         groups: &[(&str, &[Slot])],
         columns: Columns,
+        scale: f32,
     ) {
         let headers: &[&str] = match columns {
             Columns::Main => &["", "", "Riot ID", "Rank", "Impact", "K/D", "HS%"],
@@ -493,7 +547,7 @@ impl App {
         egui::Grid::new(id)
             .striped(true)
             .num_columns(headers.len())
-            .spacing([10.0, 4.0])
+            .spacing([10.0 * scale, 4.0 * scale])
             .show(ui, |ui| {
                 for (title, slots) in groups {
                     if !title.is_empty() {
@@ -508,14 +562,14 @@ impl App {
                     }
                     ui.end_row();
                     for slot in *slots {
-                        self.player_row(ui, slot, columns);
+                        self.player_row(ui, slot, columns, scale);
                         ui.end_row();
                     }
                 }
             });
     }
 
-    fn player_row(&mut self, ui: &mut egui::Ui, slot: &Slot, columns: Columns) {
+    fn player_row(&mut self, ui: &mut egui::Ui, slot: &Slot, columns: Columns, scale: f32) {
         let agent_tex = slot
             .agent
             .clone()
@@ -536,8 +590,8 @@ impl App {
         } else {
             Color32::from_white_alpha(90)
         };
-        icon_cell(ui, agent_tex, tint);
-        icon_cell(ui, rank_tex, Color32::WHITE);
+        icon_cell(ui, agent_tex, tint, scale);
+        icon_cell(ui, rank_tex, Color32::WHITE, scale);
 
         if slot.hidden {
             let agent = slot
@@ -569,24 +623,33 @@ impl App {
         }
         // Names in the main window open the details panel; the overlay scoreboard has no cursor.
         let mut toggle_details = false;
-        if columns == Columns::Main {
-            if selected {
-                text = text.underline();
+        let party = self.parties.get(&slot.puuid).copied();
+        ui.horizontal(|ui| {
+            party_dot(ui, party, scale);
+            // The dot takes its room from the name, so the column keeps its width.
+            let dot = if party.is_some() {
+                8.0 * scale + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
+            let size = [170.0 * scale - dot, 22.0 * scale];
+            if columns == Columns::Main {
+                if selected {
+                    text = text.underline();
+                }
+                let label = egui::Label::new(text)
+                    .truncate()
+                    .sense(egui::Sense::click());
+                toggle_details = ui
+                    .add_sized(size, label)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Show details: {name}"))
+                    .clicked();
+            } else {
+                ui.add_sized(size, egui::Label::new(text).truncate())
+                    .on_hover_text(name);
             }
-            toggle_details = ui
-                .add_sized(
-                    [170.0, 22.0],
-                    egui::Label::new(text)
-                        .truncate()
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("Show details: {name}"))
-                .clicked();
-        } else {
-            ui.add_sized([170.0, 22.0], egui::Label::new(text).truncate())
-                .on_hover_text(name);
-        }
+        });
 
         fetch_cell(ui, &rank, |_| self.rank_text(&rank));
         if columns == Columns::Main {
@@ -625,12 +688,30 @@ impl App {
     }
 }
 
-fn icon_cell(ui: &mut egui::Ui, tex: Option<egui::TextureId>, tint: Color32) {
-    let size = egui::vec2(ICON_SIZE, ICON_SIZE);
+fn icon_cell(ui: &mut egui::Ui, tex: Option<egui::TextureId>, tint: Color32, scale: f32) {
+    let size = egui::Vec2::splat(ICON_SIZE * scale);
     match tex {
         Some(id) => ui.add(egui::Image::new(egui::load::SizedTexture::new(id, size)).tint(tint)),
         None => ui.allocate_exact_size(size, egui::Sense::hover()).1,
     };
+}
+
+/// A dot in the party's colour before a name; nothing for players not known to be partied.
+fn party_dot(ui: &mut egui::Ui, party: Option<usize>, scale: f32) {
+    const COLORS: [Color32; 4] = [
+        Color32::from_rgb(110, 180, 255),
+        Color32::from_rgb(230, 130, 220),
+        Color32::from_rgb(120, 220, 190),
+        Color32::from_rgb(240, 160, 90),
+    ];
+    let Some(party) = party else { return };
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(8.0 * scale), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 3.5 * scale, COLORS[party % COLORS.len()]);
+    response.on_hover_text(
+        "Likely queued together: players with this colour shared a party in recent matches",
+    );
 }
 
 /// Which stat columns a player grid shows.
@@ -697,6 +778,8 @@ impl eframe::App for App {
         while let Ok(key) = self.hotkeys.try_recv() {
             self.on_hotkey(key);
         }
+        self.overlay.expire_popup(std::time::Instant::now());
+        self.open_overlay_while_minimized(ctx);
         if self
             .quota
             .is_some_and(|(_, reset, at)| at.elapsed().as_secs() < u64::from(reset))
@@ -743,7 +826,7 @@ impl eframe::App for App {
                     });
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
-                        .show(ui, |ui| self.detail_card(ui, &puuid));
+                        .show(ui, |ui| self.detail_card(ui, &puuid, 1.0));
                     if close {
                         self.details = None;
                     }
@@ -772,8 +855,12 @@ mod ui_tests {
             notice: None,
             local_notice: None,
             assets: None,
+            me: None,
             roster: None,
             players: HashMap::new(),
+            parties: HashMap::new(),
+            rr: HashMap::new(),
+            report: None,
             lookup: None,
             icons: HashMap::new(),
             icons_requested: HashSet::new(),
@@ -792,6 +879,7 @@ mod ui_tests {
         app.roster = Some(Roster {
             match_id: "old".into(),
             ffa: false,
+            map: String::new(),
             slots: vec![Slot {
                 puuid: "old-player".into(),
                 side: Side::Ally,
