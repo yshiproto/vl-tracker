@@ -13,11 +13,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::impact::MatchDto;
-use crate::model::{ActRank, Error, Rank, RankProfile, Result, Stats};
+use crate::model::{ActRank, Error, MatchSummary, Rank, RankProfile, Result, Stats};
 
 const BASE: &str = "https://api.henrikdev.xyz/valorant/";
 /// Matches used for the per-player stat summary.
-const STATS_MATCHES: u32 = 20;
+const STATS_MATCHES: usize = 20;
+/// Matches requested for the local player, whose history also feeds the per-map agent record. The
+/// endpoint costs one request whatever the size.
+const OWN_HISTORY: usize = 100;
 /// Full matches per page for the impact rating (two pages = last 10).
 pub const IMPACT_PAGE: u32 = 5;
 /// Full-match requests can make HenrikDev fetch several matches from Riot first.
@@ -83,6 +86,8 @@ struct SeasonRefDto {
 
 #[derive(Deserialize)]
 struct StoredMatchDto {
+    #[serde(default)]
+    meta: StoredMetaDto,
     stats: StoredStatsDto,
     #[serde(default)]
     teams: RoundsDto,
@@ -90,13 +95,60 @@ struct StoredMatchDto {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct StoredMetaDto {
+    id: String,
+    map: NamedDto,
+    /// RFC 3339.
+    started_at: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NamedDto {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct StoredStatsDto {
     team: String,
+    character: NamedDto,
     score: u32,
     kills: u32,
     deaths: u32,
+    assists: u32,
     shots: ShotsDto,
     damage: DamageDto,
+}
+
+impl StoredMatchDto {
+    /// Rounds won by the player's team and by the other team.
+    fn rounds(&self) -> (u32, u32) {
+        if self.stats.team.eq_ignore_ascii_case("red") {
+            (self.teams.red, self.teams.blue)
+        } else {
+            (self.teams.blue, self.teams.red)
+        }
+    }
+
+    fn summary(&self) -> MatchSummary {
+        let s = &self.stats;
+        let (rounds_won, rounds_lost) = self.rounds();
+        MatchSummary {
+            id: self.meta.id.clone(),
+            map: self.meta.map.name.clone(),
+            agent: s.character.id.to_ascii_lowercase(),
+            date: self.meta.started_at.chars().take(10).collect(),
+            rounds_won,
+            rounds_lost,
+            kills: s.kills,
+            deaths: s.deaths,
+            assists: s.assists,
+            acs: s.score as f32 / (rounds_won + rounds_lost).max(1) as f32,
+            hs_pct: s.shots.head as f32 * 100.0 / s.shots.total().max(1) as f32,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -105,6 +157,12 @@ struct ShotsDto {
     head: u32,
     body: u32,
     leg: u32,
+}
+
+impl ShotsDto {
+    fn total(&self) -> u32 {
+        self.head + self.body + self.leg
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -190,9 +248,9 @@ impl Henrik {
         Ok(RankProfile { current: Rank { tier: dto.current.tier.id, rr: dto.current.rr }, acts })
     }
 
-    /// Summary over the last `STATS_MATCHES` competitive games.
-    pub async fn stats(&self, region: &str, puuid: &str) -> Result<Stats> {
-        let size = STATS_MATCHES.to_string();
+    /// Summary over the last `STATS_MATCHES` competitive games. `own` keeps a longer match history.
+    pub async fn stats(&self, region: &str, puuid: &str, own: bool) -> Result<Stats> {
+        let size = if own { OWN_HISTORY } else { STATS_MATCHES }.to_string();
         let matches: Vec<StoredMatchDto> = self
             .get(
                 &["v1", "by-puuid", "stored-matches", region, puuid],
@@ -201,6 +259,11 @@ impl Henrik {
             )
             .await?;
         aggregate(&matches).ok_or(Error::NotFound)
+    }
+
+    /// One match's full timeline. `NotFound` until Riot publishes it, shortly after it ends.
+    pub async fn match_by_id(&self, region: &str, match_id: &str) -> Result<MatchDto> {
+        self.get(&["v4", "match", region, match_id], &[], Some(SLOW_TIMEOUT)).await
     }
 
     /// One page of full competitive match timelines, newest first, starting `start` matches back
@@ -321,25 +384,22 @@ impl Henrik {
 }
 
 fn aggregate(matches: &[StoredMatchDto]) -> Option<Stats> {
-    if matches.is_empty() {
+    let recent = &matches[..matches.len().min(STATS_MATCHES)];
+    if recent.is_empty() {
         return None;
     }
     let (mut kills, mut deaths, mut head, mut shots) = (0u32, 0u32, 0u32, 0u32);
     let (mut score, mut damage, mut rounds, mut wins, mut losses) = (0u32, 0u32, 0u32, 0u32, 0u32);
-    for m in matches {
+    for m in recent {
         let s = &m.stats;
         kills += s.kills;
         deaths += s.deaths;
         head += s.shots.head;
-        shots += s.shots.head + s.shots.body + s.shots.leg;
+        shots += s.shots.total();
         score += s.score;
         damage += s.damage.made;
-        rounds += m.teams.red + m.teams.blue;
-        let (mine, theirs) = if s.team.eq_ignore_ascii_case("red") {
-            (m.teams.red, m.teams.blue)
-        } else {
-            (m.teams.blue, m.teams.red)
-        };
+        let (mine, theirs) = m.rounds();
+        rounds += mine + theirs;
         match mine.cmp(&theirs) {
             std::cmp::Ordering::Greater => wins += 1,
             std::cmp::Ordering::Less => losses += 1,
@@ -350,11 +410,12 @@ fn aggregate(matches: &[StoredMatchDto]) -> Option<Stats> {
     Some(Stats {
         kd: kills as f32 / deaths.max(1) as f32,
         hs_pct: if shots == 0 { 0.0 } else { head as f32 * 100.0 / shots as f32 },
-        matches: matches.len() as u32,
+        matches: recent.len() as u32,
         wins,
         losses,
         acs: per_round(score),
         adr: per_round(damage),
+        history: matches.iter().map(StoredMatchDto::summary).collect(),
     })
 }
 
@@ -379,6 +440,20 @@ mod tests {
         assert_eq!(s.acs, 8000.0 / 64.0);
         assert_eq!(s.adr, 4000.0 / 64.0);
         assert!(aggregate(&[]).is_none());
+    }
+
+    #[test]
+    fn history_keeps_each_match_but_stats_cover_only_the_recent_ones() {
+        let one = r#"{"meta":{"id":"m","map":{"id":"x","name":"Ascent"},"started_at":"2026-07-10T12:34:56Z"},
+                      "stats":{"team":"Blue","character":{"id":"ABC","name":"Jett"},"score":4000,"kills":18,"deaths":9,
+                               "assists":4,"shots":{"head":5,"body":15,"leg":0}},"teams":{"red":7,"blue":13}}"#;
+        let json = format!("[{}]", vec![one; STATS_MATCHES + 5].join(","));
+        let matches: Vec<StoredMatchDto> = serde_json::from_str(&json).unwrap();
+        let s = aggregate(&matches).unwrap();
+        assert_eq!((s.matches as usize, s.history.len()), (STATS_MATCHES, STATS_MATCHES + 5));
+        let m = &s.history[0];
+        assert_eq!((m.map.as_str(), m.agent.as_str(), m.date.as_str()), ("Ascent", "abc", "2026-07-10"));
+        assert_eq!((m.rounds_won, m.rounds_lost, m.acs, m.hs_pct), (13, 7, 200.0, 25.0));
     }
 
     #[test]
