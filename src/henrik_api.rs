@@ -4,8 +4,8 @@
 //! not knowable up front. The gate trusts the server: it follows `X-RateLimit-Remaining` /
 //! `X-RateLimit-Reset`, pauses at zero, and honours `Retry-After` on 429.
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use parking_lot::Mutex;
 
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
@@ -13,11 +13,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::impact::MatchDto;
-use crate::model::{ActRank, Error, Rank, RankProfile, Result, Stats};
+use crate::model::{ActRank, Error, MatchSummary, Rank, RankProfile, Result, Stats};
 
 const BASE: &str = "https://api.henrikdev.xyz/valorant/";
 /// Matches used for the per-player stat summary.
-const STATS_MATCHES: u32 = 20;
+const STATS_MATCHES: usize = 20;
+/// Matches requested for the local player, whose history also feeds the per-map agent record. The
+/// endpoint costs one request whatever the size.
+const OWN_HISTORY: usize = 100;
 /// Full matches per page for the impact rating (two pages = last 10).
 pub const IMPACT_PAGE: u32 = 5;
 /// Full-match requests can make HenrikDev fetch several matches from Riot first.
@@ -83,6 +86,8 @@ struct SeasonRefDto {
 
 #[derive(Deserialize)]
 struct StoredMatchDto {
+    #[serde(default)]
+    meta: StoredMetaDto,
     stats: StoredStatsDto,
     #[serde(default)]
     teams: RoundsDto,
@@ -90,13 +95,60 @@ struct StoredMatchDto {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct StoredMetaDto {
+    id: String,
+    map: NamedDto,
+    /// RFC 3339.
+    started_at: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NamedDto {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct StoredStatsDto {
     team: String,
+    character: NamedDto,
     score: u32,
     kills: u32,
     deaths: u32,
+    assists: u32,
     shots: ShotsDto,
     damage: DamageDto,
+}
+
+impl StoredMatchDto {
+    /// Rounds won by the player's team and by the other team.
+    fn rounds(&self) -> (u32, u32) {
+        if self.stats.team.eq_ignore_ascii_case("red") {
+            (self.teams.red, self.teams.blue)
+        } else {
+            (self.teams.blue, self.teams.red)
+        }
+    }
+
+    fn summary(&self) -> MatchSummary {
+        let s = &self.stats;
+        let (rounds_won, rounds_lost) = self.rounds();
+        MatchSummary {
+            id: self.meta.id.clone(),
+            map: self.meta.map.name.clone(),
+            agent: s.character.id.to_ascii_lowercase(),
+            date: self.meta.started_at.chars().take(10).collect(),
+            rounds_won,
+            rounds_lost,
+            kills: s.kills,
+            deaths: s.deaths,
+            assists: s.assists,
+            acs: s.score as f32 / (rounds_won + rounds_lost).max(1) as f32,
+            hs_pct: s.shots.head as f32 * 100.0 / s.shots.total().max(1) as f32,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -105,6 +157,12 @@ struct ShotsDto {
     head: u32,
     body: u32,
     leg: u32,
+}
+
+impl ShotsDto {
+    fn total(&self) -> u32 {
+        self.head + self.body + self.leg
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -126,10 +184,22 @@ struct Budget {
     reset_at: Instant,
 }
 
+/// Snapshot of the HenrikDev window for the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    pub remaining: u32,
+    pub reset_secs: u32,
+}
+
+/// Reserve cheap lookups plus the possible cost of an uncached five-match page.
+const CHEAP_RESERVE: u32 = 4;
+const DEEP_PAGE_COST: u32 = IMPACT_PAGE + 1;
+
 pub struct Henrik {
     http: reqwest::Client,
     key: Mutex<String>,
     in_flight: Semaphore,
+    deep_in_flight: Semaphore,
     budget: Mutex<Budget>,
 }
 
@@ -139,12 +209,16 @@ impl Henrik {
             http,
             key: Mutex::new(key),
             in_flight: Semaphore::new(MAX_IN_FLIGHT),
+            deep_in_flight: Semaphore::new(1),
             budget: Mutex::new(Budget { remaining: None, reset_at: Instant::now() }),
         }
     }
 
     pub fn set_key(&self, key: String) {
-        *self.key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+        *self.key.lock() = key;
+        let mut budget = self.budget.lock();
+        budget.remaining = None;
+        budget.reset_at = Instant::now();
     }
 
     pub async fn account(&self, name: &str, tag: &str) -> Result<Account> {
@@ -174,9 +248,9 @@ impl Henrik {
         Ok(RankProfile { current: Rank { tier: dto.current.tier.id, rr: dto.current.rr }, acts })
     }
 
-    /// Summary over the last `STATS_MATCHES` competitive games.
-    pub async fn stats(&self, region: &str, puuid: &str) -> Result<Stats> {
-        let size = STATS_MATCHES.to_string();
+    /// Summary over the last `STATS_MATCHES` competitive games. `own` keeps a longer match history.
+    pub async fn stats(&self, region: &str, puuid: &str, own: bool) -> Result<Stats> {
+        let size = if own { OWN_HISTORY } else { STATS_MATCHES }.to_string();
         let matches: Vec<StoredMatchDto> = self
             .get(
                 &["v1", "by-puuid", "stored-matches", region, puuid],
@@ -187,9 +261,18 @@ impl Henrik {
         aggregate(&matches).ok_or(Error::NotFound)
     }
 
+    /// One match's full timeline. `NotFound` until Riot publishes it, shortly after it ends.
+    pub async fn match_by_id(&self, region: &str, match_id: &str) -> Result<MatchDto> {
+        self.get(&["v4", "match", region, match_id], &[], Some(SLOW_TIMEOUT)).await
+    }
+
     /// One page of full competitive match timelines, newest first, starting `start` matches back
     /// (costs 1 plus 1 per match HenrikDev has not stored yet).
     pub async fn recent_matches(&self, region: &str, puuid: &str, start: u32) -> Result<Vec<MatchDto>> {
+        let _deep = self.deep_in_flight.acquire().await.expect("semaphore never closed");
+        while let wait @ 1.. = self.deep_wait_secs() {
+            tokio::time::sleep(Duration::from_secs(wait.into())).await;
+        }
         let (size, start) = (IMPACT_PAGE.to_string(), start.to_string());
         self.get(
             &["v4", "by-puuid", "matches", region, "pc", puuid],
@@ -205,7 +288,7 @@ impl Henrik {
         query: &[(&str, &str)],
         timeout: Option<Duration>,
     ) -> Result<T> {
-        let key = self.key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let key = self.key.lock().clone();
         if key.is_empty() {
             return Err(Error::NoApiKey);
         }
@@ -235,12 +318,31 @@ impl Henrik {
         Err(Error::RateLimited)
     }
 
+    /// Current window as last reported by the server (`None` before the first response).
+    pub fn quota(&self) -> Option<Quota> {
+        let b = self.budget.lock();
+        let reset_secs = b.reset_at.saturating_duration_since(Instant::now()).as_secs().saturating_add(1) as u32;
+        b.remaining.map(|remaining| Quota { remaining, reset_secs })
+    }
+
+    /// Seconds a deep fetch should wait before its next page; cheap calls retain headroom
+    /// even if HenrikDev needs to fetch all five matches from Riot. 0 when it can go now.
+    pub fn deep_wait_secs(&self) -> u32 {
+        let b = self.budget.lock();
+        let now = Instant::now();
+        if b.remaining.is_some_and(|n| n < CHEAP_RESERVE + DEEP_PAGE_COST) && now < b.reset_at {
+            b.reset_at.duration_since(now).as_secs().saturating_add(1) as u32
+        } else {
+            0
+        }
+    }
+
     /// Bounds concurrency and waits out an exhausted window.
     async fn acquire(&self) -> SemaphorePermit<'_> {
         let permit = self.in_flight.acquire().await.expect("semaphore never closed");
         loop {
             let wait = {
-                let mut b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                let mut b = self.budget.lock();
                 let now = Instant::now();
                 match b.remaining {
                     Some(0) if now < b.reset_at => Some(b.reset_at - now),
@@ -265,7 +367,7 @@ impl Henrik {
 
     fn observe(&self, resp: &reqwest::Response) {
         let header = |name: &str| -> Option<u64> { resp.headers().get(name)?.to_str().ok()?.trim().parse().ok() };
-        let mut b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self.budget.lock();
         if resp.status() == StatusCode::TOO_MANY_REQUESTS {
             let secs = header("retry-after").or_else(|| header("x-ratelimit-reset")).unwrap_or(60);
             b.remaining = Some(0);
@@ -282,25 +384,22 @@ impl Henrik {
 }
 
 fn aggregate(matches: &[StoredMatchDto]) -> Option<Stats> {
-    if matches.is_empty() {
+    let recent = &matches[..matches.len().min(STATS_MATCHES)];
+    if recent.is_empty() {
         return None;
     }
     let (mut kills, mut deaths, mut head, mut shots) = (0u32, 0u32, 0u32, 0u32);
     let (mut score, mut damage, mut rounds, mut wins, mut losses) = (0u32, 0u32, 0u32, 0u32, 0u32);
-    for m in matches {
+    for m in recent {
         let s = &m.stats;
         kills += s.kills;
         deaths += s.deaths;
         head += s.shots.head;
-        shots += s.shots.head + s.shots.body + s.shots.leg;
+        shots += s.shots.total();
         score += s.score;
         damage += s.damage.made;
-        rounds += m.teams.red + m.teams.blue;
-        let (mine, theirs) = if s.team.eq_ignore_ascii_case("red") {
-            (m.teams.red, m.teams.blue)
-        } else {
-            (m.teams.blue, m.teams.red)
-        };
+        let (mine, theirs) = m.rounds();
+        rounds += mine + theirs;
         match mine.cmp(&theirs) {
             std::cmp::Ordering::Greater => wins += 1,
             std::cmp::Ordering::Less => losses += 1,
@@ -311,11 +410,12 @@ fn aggregate(matches: &[StoredMatchDto]) -> Option<Stats> {
     Some(Stats {
         kd: kills as f32 / deaths.max(1) as f32,
         hs_pct: if shots == 0 { 0.0 } else { head as f32 * 100.0 / shots as f32 },
-        matches: matches.len() as u32,
+        matches: recent.len() as u32,
         wins,
         losses,
         acs: per_round(score),
         adr: per_round(damage),
+        history: matches.iter().map(StoredMatchDto::summary).collect(),
     })
 }
 
@@ -340,5 +440,34 @@ mod tests {
         assert_eq!(s.acs, 8000.0 / 64.0);
         assert_eq!(s.adr, 4000.0 / 64.0);
         assert!(aggregate(&[]).is_none());
+    }
+
+    #[test]
+    fn history_keeps_each_match_but_stats_cover_only_the_recent_ones() {
+        let one = r#"{"meta":{"id":"m","map":{"id":"x","name":"Ascent"},"started_at":"2026-07-10T12:34:56Z"},
+                      "stats":{"team":"Blue","character":{"id":"ABC","name":"Jett"},"score":4000,"kills":18,"deaths":9,
+                               "assists":4,"shots":{"head":5,"body":15,"leg":0}},"teams":{"red":7,"blue":13}}"#;
+        let json = format!("[{}]", vec![one; STATS_MATCHES + 5].join(","));
+        let matches: Vec<StoredMatchDto> = serde_json::from_str(&json).unwrap();
+        let s = aggregate(&matches).unwrap();
+        assert_eq!((s.matches as usize, s.history.len()), (STATS_MATCHES, STATS_MATCHES + 5));
+        let m = &s.history[0];
+        assert_eq!((m.map.as_str(), m.agent.as_str(), m.date.as_str()), ("Ascent", "abc", "2026-07-10"));
+        assert_eq!((m.rounds_won, m.rounds_lost, m.acs, m.hs_pct), (13, 7, 200.0, 25.0));
+    }
+
+    #[test]
+    fn deep_gate_reserves_full_page_and_reopens_after_reset() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let api = Henrik::new(reqwest::Client::new(), "unused".into());
+        let mut b = api.budget.lock();
+        b.remaining = Some(CHEAP_RESERVE + DEEP_PAGE_COST);
+        b.reset_at = Instant::now() + Duration::from_secs(60);
+        drop(b);
+        assert_eq!(api.deep_wait_secs(), 0);
+        api.budget.lock().remaining = Some(CHEAP_RESERVE + DEEP_PAGE_COST - 1);
+        assert!(api.deep_wait_secs() >= 60);
+        api.budget.lock().reset_at = Instant::now() - Duration::from_secs(1);
+        assert_eq!(api.deep_wait_secs(), 0, "an expired window must not wait forever");
     }
 }
